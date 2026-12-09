@@ -11,6 +11,7 @@
 
 #include <vector>
 #include <memory>
+#include <cmath>
 #include <csignal>  // raise(SIGTRAP)
 #include <thread>
 #include <unistd.h>
@@ -29,6 +30,259 @@ static void ggml_zdnn_compute_forward_mul_mat(
     }
 }
 
+static constexpr uint32_t GGML_ZDNN_API_1_0 = 0x010000;
+static constexpr uint32_t GGML_ZDNN_API_1_1 = 0x010100;
+
+static bool ggml_zdnn_pointwise_is_binary(const ggml_tensor * dst) {
+    switch (dst->op) {
+        case GGML_OP_ADD:
+        case GGML_OP_SUB:
+        case GGML_OP_MUL:
+        case GGML_OP_DIV:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool ggml_zdnn_pointwise_needs_tmp(const ggml_tensor * dst) {
+    return dst->op == GGML_OP_UNARY && ggml_get_unary_op(dst) == GGML_UNARY_OP_SILU;
+}
+
+static zdnn_status ggml_zdnn_pointwise_call(
+        const ggml_tensor * dst, const zdnn_ztensor * a, const zdnn_ztensor * b, zdnn_ztensor * tmp, zdnn_ztensor * y) {
+    switch (dst->op) {
+        case GGML_OP_ADD:        return zdnn_add(a, b, y);
+        case GGML_OP_SUB:        return zdnn_sub(a, b, y);
+        case GGML_OP_MUL:        return zdnn_mul(a, b, y);
+        case GGML_OP_DIV:        return zdnn_div(a, b, y);
+        case GGML_OP_SQR:        return zdnn_mul(a, a, y);
+        case GGML_OP_SQRT:       return zdnn_sqrt(a, y);
+        case GGML_OP_LOG:        return zdnn_log(a, y);
+        case GGML_OP_LEAKY_RELU: return zdnn_leaky_relu(a, nullptr, ggml_get_op_params_f32(dst, 0), y);
+        case GGML_OP_UNARY:
+            switch (ggml_get_unary_op(dst)) {
+                case GGML_UNARY_OP_TANH:    return zdnn_tanh(a, y);
+                case GGML_UNARY_OP_RELU:    return zdnn_relu(a, nullptr, y);
+                case GGML_UNARY_OP_SIGMOID: return zdnn_sigmoid(a, y);
+                case GGML_UNARY_OP_GELU:    return zdnn_gelu(a, y);
+                case GGML_UNARY_OP_EXP:     return zdnn_exp(a, y);
+                case GGML_UNARY_OP_SILU:
+                    {
+                        const zdnn_status status = zdnn_sigmoid(a, tmp);
+                        if (status != ZDNN_OK) {
+                            return status;
+                        }
+                        return zdnn_mul(a, tmp, y);
+                    }
+                default:
+                    break;
+            }
+            break;
+        default:
+            break;
+    }
+    return ZDNN_UNAVAILABLE_FUNCTION;
+}
+
+static bool ggml_zdnn_supports_pointwise(
+        const ggml_backend_zdnn_device_context * ctx_dev, const ggml_tensor * op,
+        nnpa_function_code function, uint32_t api, int64_t min_elements) {
+    if (!ctx_dev->has_parmblkformat_0 || !zdnn_is_version_runnable(api) || !zdnn_is_nnpa_function_installed(1, function)) {
+        return false;
+    }
+
+    const int32_t n_src = ggml_zdnn_pointwise_is_binary(op) ? 2 : 1;
+    if (op->type != GGML_TYPE_F32 || !ggml_is_contiguous(op)) {
+        return false;
+    }
+    for (int32_t i = 0; i < n_src; i++) {
+        const ggml_tensor * src = op->src[i];
+        if (src == nullptr || src->type != op->type || !ggml_are_same_shape(src, op) || !ggml_is_contiguous(src)) {
+            return false;
+        }
+    }
+
+    // Conversion costs dominate small tensors.
+    constexpr int64_t stick_elems = 64;
+    const int64_t n = ggml_nelements(op);
+    if (n < std::max<int64_t>(min_elements, 1024) || n % stick_elems != 0 || n / stick_elems > zdnn_get_max_for_dim(2)) {
+        return false;
+    }
+
+    // Pack into full sticks to reduce page padding.
+    zdnn_tensor_desc pre, tfm;
+    zdnn_init_pre_transformed_desc(ZDNN_NHWC, FP32, &pre, 1u, 1u, (uint32_t)(n / stick_elems), (uint32_t)stick_elems);
+    return zdnn_generate_transformed_desc(&pre, &tfm) == ZDNN_OK &&
+           zdnn_getsize_ztensor(&tfm) <= zdnn_get_nnpa_max_tensor_size();
+}
+
+static bool ggml_zdnn_pointwise_input_in_range(const float * data, int64_t n) {
+    constexpr float min_nonzero = 0x1.008p-31f;
+    constexpr float max_finite  = 0x1.ffp32f;
+    for (int64_t i = 0; i < n; i++) {
+        const float x = std::abs(data[i]);
+        if (!(x <= max_finite && (x == 0.0f || x >= min_nonzero))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool ggml_zdnn_pointwise_overlaps(const ggml_tensor * src, const ggml_tensor * dst, size_t size) {
+    const uintptr_t a = (uintptr_t)src->data;
+    const uintptr_t b = (uintptr_t)dst->data;
+    return (a < b ? b - a : a - b) < size;
+}
+
+// Elements per thread below which thread startup costs more than the split saves.
+static constexpr int64_t GGML_ZDNN_POINTWISE_CHUNK_MIN = 16384;
+
+static zdnn_status ggml_zdnn_compute_pointwise(ggml_backend_zdnn_context * ctx, ggml_tensor * dst) {
+    constexpr int64_t stick_elems = 64;
+    const int32_t n_src  = ggml_zdnn_pointwise_is_binary(dst) ? 2 : 1;
+    const bool    tmp    = ggml_zdnn_pointwise_needs_tmp(dst);
+    const int64_t n      = ggml_nelements(dst);
+    const int64_t sticks = n / stick_elems;
+    const size_t  size   = ggml_nbytes(dst);
+
+    const int32_t n_chunks = (int32_t)std::max<int64_t>(1, std::min<int64_t>(ctx->n_threads, n / GGML_ZDNN_POINTWISE_CHUNK_MIN));
+
+    // Each chunk is a run of whole sticks with its own descriptors and buffers.
+    std::vector<zdnn_tensor_desc> pre(n_chunks), tfm(n_chunks);
+    std::vector<int64_t> stick0(n_chunks + 1);
+    std::vector<uint64_t> offset(n_chunks + 1, 0);
+    for (int32_t c = 0; c < n_chunks; c++) {
+        stick0[c]     = c * sticks / n_chunks;
+        stick0[c + 1] = (c + 1) * sticks / n_chunks;
+        zdnn_init_pre_transformed_desc(ZDNN_NHWC, FP32, &pre[c], 1u, 1u, (uint32_t)(stick0[c + 1] - stick0[c]), (uint32_t)stick_elems);
+        const zdnn_status status = zdnn_generate_transformed_desc(&pre[c], &tfm[c]);
+        if (status != ZDNN_OK) {
+            return status;
+        }
+        offset[c + 1] = offset[c] + zdnn_getsize_ztensor(&tfm[c]);
+    }
+
+    bool overlaps = false;
+    for (int32_t i = 0; i < n_src; i++) {
+        overlaps = overlaps || ggml_zdnn_pointwise_overlaps(dst->src[i], dst, size);
+    }
+
+    // Allocate everything here because the pool is not thread safe.
+    const int32_t n_bufs = n_src + (tmp ? 1 : 0) + 1;
+    ggml_zdnn_pool_alloc<uint8_t> alloc_bufs, alloc_host;
+    uint8_t * bufs = alloc_bufs.alloc(ctx->pool, n_bufs * offset[n_chunks]);
+    float * out = overlaps ? (float *)alloc_host.alloc(ctx->pool, size) : (float *)dst->data;
+
+    std::vector<zdnn_status> statuses(n_chunks, ZDNN_OK);
+    ggml_zdnn_parallel_for(n_chunks, n_chunks, [&](int64_t c_start, int64_t c_end) {
+        for (int64_t c = c_start; c < c_end; c++) {
+            const int64_t e0 = stick0[c] * stick_elems;
+            const int64_t ne = (stick0[c + 1] - stick0[c]) * stick_elems;
+            const uint64_t zsize = offset[c + 1] - offset[c];
+
+            zdnn_ztensor z[4];
+            for (int32_t i = 0; i < n_bufs; i++) {
+                zdnn_init_ztensor(&pre[c], &tfm[c], &z[i]);
+                z[i].buffer      = bufs + i * offset[n_chunks] + offset[c];
+                z[i].buffer_size = zsize;
+            }
+            zdnn_ztensor * zdst = &z[n_bufs - 1];
+
+            zdnn_status status = ZDNN_OK;
+            for (int32_t i = 0; i < n_src && status == ZDNN_OK; i++) {
+                const float * x = (const float *)dst->src[i]->data + e0;
+                // Stickification can silently flush small nonzero inputs to zero.
+                status = ggml_zdnn_pointwise_input_in_range(x, ne) ? zdnn_transform_ztensor(&z[i], x) : ZDNN_ELEMENT_RANGE_VIOLATION;
+            }
+            if (status == ZDNN_OK) {
+                status = ggml_zdnn_pointwise_call(dst, &z[0], n_src > 1 ? &z[1] : nullptr, tmp ? &z[n_src] : nullptr, zdst);
+            }
+            if (status == ZDNN_OK) {
+                status = zdnn_transform_origtensor(zdst, out + e0);
+            }
+            // NNPA can flush small results to zero without reporting a range violation.
+            if (status == ZDNN_OK && dst->op == GGML_OP_UNARY &&
+                (ggml_get_unary_op(dst) == GGML_UNARY_OP_EXP || ggml_get_unary_op(dst) == GGML_UNARY_OP_SIGMOID)) {
+                if (std::find(out + e0, out + e0 + ne, 0.0f) != out + e0 + ne) {
+                    status = ZDNN_ELEMENT_RANGE_VIOLATION;
+                }
+            }
+            statuses[c] = status;
+        }
+    });
+
+    // A hard error wins over a range violation, which only asks for a CPU retry.
+    zdnn_status result = ZDNN_OK;
+    for (const zdnn_status status : statuses) {
+        if (status == ZDNN_OK) {
+            continue;
+        }
+        if (result == ZDNN_OK || (status != ZDNN_ELEMENT_RANGE_VIOLATION && status != ZDNN_CONVERT_FAILURE)) {
+            result = status;
+        }
+    }
+    if (result != ZDNN_OK) {
+        return result;
+    }
+
+    // Keep aliased inputs intact until the output conversion succeeds.
+    if (out != dst->data) {
+        memcpy(dst->data, out, size);
+    }
+    return ZDNN_OK;
+}
+
+static enum ggml_status ggml_zdnn_compute_cpu(ggml_backend_zdnn_context * ctx, ggml_tensor * dst) {
+    if (ctx->cpu_fallback == nullptr) {
+        ctx->cpu_fallback = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+        if (ctx->cpu_fallback == nullptr) {
+            return GGML_STATUS_FAILED;
+        }
+    }
+
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(ctx->cpu_fallback));
+    auto set_n_threads = (ggml_backend_set_n_threads_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_threads");
+    if (set_n_threads != nullptr) {
+        set_n_threads(ctx->cpu_fallback, ctx->n_threads);
+    }
+
+    ggml_context * graph_ctx = ggml_init({ ggml_graph_overhead_custom(1, false), nullptr, true });
+    if (graph_ctx == nullptr) {
+        return GGML_STATUS_ALLOC_FAILED;
+    }
+    ggml_cgraph * graph = ggml_new_graph_custom(graph_ctx, 1, false);
+    ggml_graph_add_node(graph, dst);
+    const enum ggml_status status = ggml_backend_graph_compute(ctx->cpu_fallback, graph);
+    ggml_free(graph_ctx);
+    return status;
+}
+
+static bool ggml_zdnn_is_tensor_own(const ggml_tensor * tensor) {
+    return tensor->buffer != nullptr && tensor->buffer->buft == ggml_backend_zdnn_buffer_type();
+}
+
+static void ggml_zdnn_reset_tensor(const ggml_tensor * tensor);
+
+static bool ggml_zdnn_compute_forward_pointwise(ggml_backend_zdnn_context * ctx, ggml_tensor * dst) {
+    const zdnn_status status = ggml_zdnn_compute_pointwise(ctx, dst);
+    if (status == ZDNN_ELEMENT_RANGE_VIOLATION || status == ZDNN_CONVERT_FAILURE) {
+        // The scheduler cannot move a node to another backend once the graph is running.
+        if (ggml_zdnn_compute_cpu(ctx, dst) != GGML_STATUS_SUCCESS) {
+            return false;
+        }
+    } else if (status != ZDNN_OK) {
+        GGML_LOG_ERROR("%s: %s: %s\n", __func__, ggml_op_desc(dst), zdnn_get_status_message(status));
+        return false;
+    }
+
+    const ggml_tensor * base = dst->view_src != nullptr ? dst->view_src : dst;
+    if (ggml_zdnn_is_tensor_own(base)) {
+        ggml_zdnn_reset_tensor(dst);
+    }
+    return true;
+}
+
 static bool ggml_zdnn_compute_forward(
     ggml_backend_zdnn_context * ctx,
     ggml_tensor * dst) {
@@ -43,6 +297,17 @@ static bool ggml_zdnn_compute_forward(
             {
                 ggml_zdnn_flash_attn_ext(ctx, dst);
             } break;
+
+        case GGML_OP_ADD:
+        case GGML_OP_SUB:
+        case GGML_OP_MUL:
+        case GGML_OP_DIV:
+        case GGML_OP_SQR:
+        case GGML_OP_SQRT:
+        case GGML_OP_LOG:
+        case GGML_OP_LEAKY_RELU:
+        case GGML_OP_UNARY:
+            return ggml_zdnn_compute_forward_pointwise(ctx, dst);
 
         default:
             return false;
@@ -93,10 +358,6 @@ static int64_t ggml_zdnn_mul_mat_min_batch(ggml_type type, int32_t n_threads) {
         default:
             return 1;
     }
-}
-
-static bool ggml_zdnn_is_tensor_own(const ggml_tensor * tensor) {
-    return tensor->buffer != nullptr && tensor->buffer->buft == ggml_backend_zdnn_buffer_type();
 }
 
 static bool ggml_zdnn_supports_op(const ggml_backend_zdnn_device_context * ctx_dev, const ggml_tensor * op) {
@@ -165,6 +426,41 @@ static bool ggml_zdnn_supports_op(const ggml_backend_zdnn_device_context * ctx_d
 
         case GGML_OP_FLASH_ATTN_EXT:
             return ggml_zdnn_supports_flash_attn_ext(ctx_dev, op);
+
+        case GGML_OP_SQRT:
+            return ggml_zdnn_supports_pointwise(ctx_dev, op, NNPA_SQRT, GGML_ZDNN_API_1_1, 32768);
+
+        case GGML_OP_LOG:
+            return ggml_zdnn_supports_pointwise(ctx_dev, op, NNPA_LOG, GGML_ZDNN_API_1_0, 1024);
+
+        // Tested but slow on zDNN, fallback to CPU.
+        case GGML_OP_ADD:
+        case GGML_OP_SUB:
+        case GGML_OP_MUL:
+        case GGML_OP_DIV:
+        case GGML_OP_SQR:
+        case GGML_OP_LEAKY_RELU:
+            return false;
+
+        case GGML_OP_UNARY:
+            switch (ggml_get_unary_op(op)) {
+                case GGML_UNARY_OP_TANH:
+                    return ggml_zdnn_supports_pointwise(ctx_dev, op, NNPA_TANH, GGML_ZDNN_API_1_0, 1024);
+                case GGML_UNARY_OP_SIGMOID:
+                    return ggml_zdnn_supports_pointwise(ctx_dev, op, NNPA_SIGMOID, GGML_ZDNN_API_1_0, 1024);
+                case GGML_UNARY_OP_EXP:
+                    return ggml_zdnn_supports_pointwise(ctx_dev, op, NNPA_EXP, GGML_ZDNN_API_1_0, 1024);
+                case GGML_UNARY_OP_GELU:
+                    // CPU GELU uses more threads when it has more rows.
+                    return ggml_is_vector(op->src[0]) &&
+                           ggml_zdnn_supports_pointwise(ctx_dev, op, NNPA_GELU, GGML_ZDNN_API_1_1, 1024);
+                // Tested but slow on zDNN, fallback to CPU.
+                case GGML_UNARY_OP_RELU:
+                case GGML_UNARY_OP_SILU:
+                    return false;
+                default:
+                    return false;
+            }
 
         default:
             return false;
@@ -255,6 +551,7 @@ static void ggml_zdnn_free(ggml_backend_zdnn_context * ctx) {
         ZDNN_CHECK(zdnn_free_ztensor_buffer(&it.second->ztensor));
     }
 
+    ggml_backend_free(ctx->cpu_fallback);
     delete ctx;
 }
 

@@ -2,6 +2,7 @@
 #define GGML_ZDNN_COMMON_HPP
 
 #include "ggml.h"
+#include "ggml-backend.h"
 #include "ggml-impl.h"
 
 #include "zdnn.h"
@@ -71,6 +72,7 @@ struct ggml_backend_zdnn_context {
     int device;
     int32_t n_threads;  // for the CPU work around zDNN calls
     ggml_cgraph * gf;
+    ggml_backend_t cpu_fallback = nullptr;
 
     // zero bias for stacked quantized matmuls, keyed by (n_stacks, ne0)
     std::map<std::pair<int64_t, int64_t>, std::unique_ptr<ggml_backend_zdnn_buffer>> zero_bias;

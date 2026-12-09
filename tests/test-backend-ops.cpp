@@ -7822,6 +7822,15 @@ struct test_sqrt : public test_case {
         return 20.0f;
     }
 
+    double max_nmse_err(ggml_backend_t backend) override {
+        // zDNN rounds the input and output to DLFLOAT16
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        if (strcmp(ggml_backend_reg_name(reg), "zDNN") == 0) {
+            return 1e-5;
+        }
+        return test_case::max_nmse_err(backend);
+    }
+
     bool grad_precise() override {
         return true;
     }
@@ -7856,6 +7865,15 @@ struct test_log : public test_case {
             // log(1) == 0, cluster values there to keep the sum low for better precision in the backward pass:
             init_tensor_uniform(t, 0.9f, 1.1f);
         }
+    }
+
+    double max_nmse_err(ggml_backend_t backend) override {
+        // zDNN rounds the input and output to DLFLOAT16
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        if (strcmp(ggml_backend_reg_name(reg), "zDNN") == 0) {
+            return 1e-4;
+        }
+        return test_case::max_nmse_err(backend);
     }
 
     bool grad_precise() override {
